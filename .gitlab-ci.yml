@@ -1,0 +1,145 @@
+stages:
+- prepare
+- build-prod
+- build-dev
+
+variables:
+  # Docker Hub configuration (no registry URL needed for Docker Hub)
+  DOCKER_HUB_REPO: "izzymax/php"
+  BUILD_DATE: "${CI_JOB_STARTED_AT}"
+  BUILDX_VERSION: "0.14.0" # Updated for better multi-arch support
+
+prepare:
+  stage: prepare
+  image: alpine:3.20
+  script:
+  - echo "BUILD_DATE=${BUILD_DATE}" > build_info.env
+  - echo "VCS_REF=${CI_COMMIT_SHA}" >> build_info.env
+  - echo "VCS_URL=${CI_PROJECT_URL}" >> build_info.env
+  artifacts:
+    paths:
+    - build_info.env
+    expire_in: 2 hours
+
+build-prod:
+  stage: build-prod
+  image: docker:24.0
+  services:
+  - name: docker:24.0-dind
+    command: [ "--experimental" ]
+  variables:
+    DOCKER_BUILDKIT: 1
+    DOCKER_DRIVER: overlay2
+    TARGET: "prod"
+  needs: [ "prepare" ]
+  parallel:
+    matrix:
+    # Alpine builds - standard only (no IonCube)
+    - PHP_VERSION: [ "8.2", "8.3" ]
+      BASE: [ "alpine" ]
+      VARIANT: [ "standard" ]
+    # Debian builds - standard versions
+    - PHP_VERSION: [ "8.2", "8.3" ]
+      BASE: [ "debian" ]
+      VARIANT: [ "standard" ]
+    # Debian builds - IonCube versions
+    - PHP_VERSION: [ "7.4", "8.2", "8.3" ]
+      BASE: [ "debian" ]
+      VARIANT: [ "ioncube" ]
+  before_script:
+  # Install buildx
+  - mkdir -p ~/.docker/cli-plugins
+  - wget -O ~/.docker/cli-plugins/docker-buildx https://github.com/docker/buildx/releases/download/v${BUILDX_VERSION}/buildx-v${BUILDX_VERSION}.linux-amd64
+  - chmod +x ~/.docker/cli-plugins/docker-buildx
+  - docker buildx version
+
+  # Docker Hub login (no registry URL needed)
+  - echo "Logging into Docker Hub as ${DOCKER_REGISTRY_USER}..."
+  - docker login -u "$DOCKER_REGISTRY_USER" -p "$DOCKER_REGISTRY_PASSWORD" # Create and use buildx builder with multi-platform support
+  - docker buildx create --use --name multi-platform-builder-prod --platform linux/amd64,linux/arm64/v8
+  - docker buildx inspect multi-platform-builder-prod --bootstrap
+  script:
+  - |
+    # Determine build configuration based on variant
+    if [ "$VARIANT" = "ioncube" ]; then
+      DOCKERFILE="${PHP_VERSION}/Dockerfile.${BASE}-ioncube"
+      TAG_SUFFIX="-ioncube"
+      IONCUBE_LABEL="ioncube.enabled=true"
+    else
+      DOCKERFILE="${PHP_VERSION}/Dockerfile.${BASE}"
+      TAG_SUFFIX=""
+      IONCUBE_LABEL="ioncube.enabled=false"
+    fi
+
+    # Build and push multi-platform image directly with buildx
+    docker buildx build \
+      --push \
+      --platform linux/amd64,linux/arm64/v8 \
+      --target ${TARGET} \
+      --tag "${DOCKER_HUB_REPO}:${PHP_VERSION}-fpm-${BASE}-${TARGET}${TAG_SUFFIX}" \
+      --build-arg BUILD_DATE="${BUILD_DATE}" \
+      --build-arg VCS_REF="${CI_COMMIT_SHA}" \
+      --build-arg VCS_URL="${CI_PROJECT_URL}" \
+      --build-arg PHP_VERSION="${PHP_VERSION}" \
+      --build-arg TARGETPLATFORM="linux/amd64,linux/arm64/v8" \
+      --label "org.opencontainers.image.created=${BUILD_DATE}" \
+      --label "org.opencontainers.image.revision=${CI_COMMIT_SHA}" \
+      --label "org.opencontainers.image.source=${CI_PROJECT_URL}" \
+      --label "php.version=${PHP_VERSION}" \
+      --label "environment=${TARGET}" \
+      --label "${IONCUBE_LABEL}" \
+      -f ${DOCKERFILE} .
+
+build-dev:
+  stage: build-dev
+  image: docker:24.0
+  services:
+  - name: docker:24.0-dind
+    command: [ "--experimental" ]
+  variables:
+    DOCKER_BUILDKIT: 1
+    DOCKER_DRIVER: overlay2
+    TARGET: "dev"
+    VARIANT: "standard"
+  needs: [ "build-prod" ]
+  parallel:
+    matrix:
+    - PHP_VERSION: [ "8.2", "8.3" ]
+      BASE: [ "alpine", "debian" ]
+  before_script:
+  # Install buildx
+  - mkdir -p ~/.docker/cli-plugins
+  - wget -O ~/.docker/cli-plugins/docker-buildx https://github.com/docker/buildx/releases/download/v${BUILDX_VERSION}/buildx-v${BUILDX_VERSION}.linux-amd64
+  - chmod +x ~/.docker/cli-plugins/docker-buildx
+  - docker buildx version
+
+  # Docker Hub login (no registry URL needed)
+  - echo "Logging into Docker Hub as ${DOCKER_REGISTRY_USER}..."
+  - docker login -u "$DOCKER_REGISTRY_USER" -p "$DOCKER_REGISTRY_PASSWORD" # Create and use buildx builder with multi-platform support
+  - docker buildx create --use --name multi-platform-builder-dev --platform linux/amd64,linux/arm64/v8
+  - docker buildx inspect multi-platform-builder-dev --bootstrap
+  script:
+  - |
+    # Dev builds are always standard variant (no IonCube)
+    DOCKERFILE="${PHP_VERSION}/Dockerfile.${BASE}"
+    TAG_SUFFIX=""
+    IONCUBE_LABEL="ioncube.enabled=false"
+
+    # Build and push multi-platform image directly with buildx
+    docker buildx build \
+      --push \
+      --platform linux/amd64,linux/arm64/v8 \
+      --target ${TARGET} \
+      --tag "${DOCKER_HUB_REPO}:${PHP_VERSION}-fpm-${BASE}-${TARGET}" \
+      --build-arg BUILD_DATE="${BUILD_DATE}" \
+      --build-arg VCS_REF="${CI_COMMIT_SHA}" \
+      --build-arg VCS_URL="${CI_PROJECT_URL}" \
+      --build-arg PHP_VERSION="${PHP_VERSION}" \
+      --build-arg TARGETPLATFORM="linux/amd64,linux/arm64/v8" \
+      --label "org.opencontainers.image.created=${BUILD_DATE}" \
+      --label "org.opencontainers.image.revision=${CI_COMMIT_SHA}" \
+      --label "org.opencontainers.image.source=${CI_PROJECT_URL}" \
+      --label "php.version=${PHP_VERSION}" \
+      --label "environment=${TARGET}" \
+      --label "${IONCUBE_LABEL}" \
+      -f ${DOCKERFILE} .

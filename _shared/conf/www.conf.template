@@ -1,0 +1,28 @@
+[www]
+user = ${PHP_FPM_USER}
+group = ${PHP_FPM_GROUP}
+listen = ${PHP_FPM_LISTEN}
+
+; Настройки процессов
+pm = ${PHP_FPM_PM}
+pm.max_children = ${PHP_FPM_PM_MAX_CHILDREN}
+pm.start_servers = ${PHP_FPM_PM_START_SERVERS}
+pm.min_spare_servers = ${PHP_FPM_PM_MIN_SPARE_SERVERS}
+pm.max_spare_servers = ${PHP_FPM_PM_MAX_SPARE_SERVERS}
+
+; Настройки логирования
+access.log = /proc/self/fd/1
+access.format = "%R - %u %t \"%m %r%Q%q\" %s %f %{mili}d %{kilo}M %C%%"
+catch_workers_output = yes
+decorate_workers_output = no
+
+; Логирование медленных запросов
+slowlog = /dev/stdout
+request_slowlog_timeout = 10s
+
+; Настройки ошибок
+php_admin_flag[log_errors] = on
+php_admin_value[error_log] = /dev/stderr
+
+; Поддержка переменных окружения
+clear_env = no

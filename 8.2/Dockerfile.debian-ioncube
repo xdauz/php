@@ -1,0 +1,261 @@
+# Многоэтапный сборочный процесс для PHP 8.2 на Debian с поддержкой IonCube
+ARG PHP_VERSION=8.2
+ARG DEBIAN_VERSION=bullseye
+
+# Базовый этап
+FROM php:${PHP_VERSION}-fpm-${DEBIAN_VERSION} AS base
+
+# Аргументы для метаданных
+ARG BUILD_DATE
+ARG VCS_REF
+ARG VCS_URL
+ARG PHP_VERSION
+ARG TARGETPLATFORM
+
+# Добавляем метаданные
+LABEL org.opencontainers.image.created="${BUILD_DATE}" \
+      org.opencontainers.image.revision="${VCS_REF}" \
+      org.opencontainers.image.source="${VCS_URL}" \
+      org.opencontainers.image.version="${PHP_VERSION}" \
+      org.opencontainers.image.title="PHP ${PHP_VERSION} FPM для Laravel на Debian с IonCube" \
+      org.opencontainers.image.description="Оптимизированный образ PHP-FPM для Laravel приложений с IonCube Loader" \
+      org.opencontainers.image.vendor="Custom PHP Images" \
+      org.opencontainers.image.licenses="MIT" \
+      ioncube.enabled="true"
+
+# Улучшенные переменные окружения с лучшими значениями по умолчанию
+ENV PHP_MEMORY_LIMIT="256M" \
+    PHP_MAX_EXECUTION_TIME="60" \
+    PHP_UPLOAD_MAX_FILESIZE="100M" \
+    PHP_POST_MAX_SIZE="100M" \
+    PHP_EXPOSE_PHP="Off" \
+    PHP_FPM_USER="www-data" \
+    PHP_FPM_GROUP="www-data" \
+    PHP_FPM_LISTEN="9000" \
+    PHP_FPM_PM="dynamic" \
+    PHP_FPM_PM_MAX_CHILDREN="20" \
+    PHP_FPM_PM_START_SERVERS="3" \
+    PHP_FPM_PM_MIN_SPARE_SERVERS="2" \
+    PHP_FPM_PM_MAX_SPARE_SERVERS="5" \
+    COMPOSER_ALLOW_SUPERUSER="1" \
+    COMPOSER_HOME="/composer" \
+    PATH="/composer/vendor/bin:$PATH" \
+    DEBIAN_FRONTEND="noninteractive" \
+    TZ="UTC" \
+    PHP_OPCACHE_ENABLE="1" \
+    PHP_OPCACHE_MEMORY_CONSUMPTION="256" \
+    PHP_OPCACHE_MAX_ACCELERATED_FILES="10000" \
+    PHP_OPCACHE_MAX_WASTED_PERCENTAGE="10" \
+    PHP_OPCACHE_VALIDATE_TIMESTAMPS="0"
+
+# Копируем необходимые файлы
+COPY ./_shared/docker-entrypoint.sh /usr/local/bin/
+COPY ./_shared/conf/www.conf.template /usr/local/etc/php-fpm.d/www.conf.template
+COPY ./_shared/conf/php-overrides.ini /usr/local/etc/php/conf.d/99-overrides.ini.template
+
+# Установка системных зависимостей с оптимизацией для multi-arch
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        curl \
+        ca-certificates \
+        libfreetype6-dev \
+        libjpeg62-turbo-dev \
+        libpng-dev \
+        libwebp-dev \
+        libxml2-dev \
+        libzip-dev \
+        libicu-dev \
+        libonig-dev \
+        libmemcached-dev \
+        libz-dev \
+        zlib1g-dev \
+        libsasl2-dev \
+        unzip \
+        gettext-base \
+        git \
+        gnupg \
+        apt-transport-https \
+        tzdata \
+        gosu; \
+    # Очистка кэшей APT
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /tmp/* /var/tmp/*;
+
+# Установка расширений PHP с улучшенной конфигурацией
+RUN set -eux; \
+    # Конфигурация GD с поддержкой WebP
+    docker-php-ext-configure gd --with-freetype --with-jpeg --with-webp; \
+    # Установка базовых расширений
+    docker-php-ext-install -j$(nproc) \
+        pcntl \
+        exif \
+        bcmath \
+        calendar \
+        gd \
+        intl \
+        xml \
+        zip \
+        mysqli \
+        pdo \
+        pdo_mysql \
+        opcache; \
+    # Установка PECL расширений
+    pecl install \
+        redis-6.0.2 \
+        memcached-3.2.0; \
+    docker-php-ext-enable redis memcached; \
+    # Очистка временных файлов PECL
+    rm -rf /tmp/pear /usr/share/doc /usr/share/man;
+
+# Установка IonCube Loader с поддержкой multi-arch
+RUN set -eux; \
+    # Определяем архитектуру системы
+    export ARCH=$(uname -m); \
+    case "$ARCH" in \
+        x86_64) \
+            export IONCUBE_ARCH="lin_x86-64"; \
+            ;; \
+        aarch64|arm64) \
+            export IONCUBE_ARCH="lin_aarch64"; \
+            ;; \
+        armv7l|armhf) \
+            export IONCUBE_ARCH="lin_armv7l"; \
+            ;; \
+        *) \
+            echo "Unsupported architecture: $ARCH"; \
+            exit 1; \
+            ;; \
+    esac; \
+    # Скачиваем и устанавливаем IonCube
+    curl -fsSL -o ioncube.tar.gz "https://downloads.ioncube.com/loader_downloads/ioncube_loaders_${IONCUBE_ARCH}.tar.gz"; \
+    tar -xzf ioncube.tar.gz; \
+    # Определяем правильный файл лоадера для PHP 8.2
+    PHP_VERSION_SHORT="8.2"; \
+    mv "ioncube/ioncube_loader_lin_${PHP_VERSION_SHORT}.so" "$(php-config --extension-dir)/"; \
+    # Создаем конфигурацию IonCube (порядок загрузки важен - должен быть первым)
+    echo "zend_extension=$(php-config --extension-dir)/ioncube_loader_lin_${PHP_VERSION_SHORT}.so" > "$PHP_INI_DIR/conf.d/00-ioncube.ini"; \
+    # Очистка временных файлов
+    rm -rf ioncube ioncube.tar.gz; \
+    # Проверяем, что IonCube загружен правильно
+    php -m | grep -i ioncube || { echo "IonCube не загружен!"; php -v; exit 1; };
+
+# Установка Composer с проверкой подписи
+RUN set -eux; \
+    # Скачиваем Composer с официального источника
+    EXPECTED_CHECKSUM="$(curl -sS https://composer.github.io/installer.sig)"; \
+    php -r "copy('https://getcomposer.org/installer', 'composer-setup.php');"; \
+    ACTUAL_CHECKSUM="$(php -r "echo hash_file('sha384', 'composer-setup.php');")"; \
+    if [ "$EXPECTED_CHECKSUM" != "$ACTUAL_CHECKSUM" ]; then \
+        >&2 echo 'ERROR: Invalid installer checksum'; \
+        rm composer-setup.php; \
+        exit 1; \
+    fi; \
+    php composer-setup.php --install-dir=/usr/local/bin --filename=composer; \
+    rm composer-setup.php; \
+    mkdir -p /composer; \
+    composer --version;
+
+# Настройка директорий и разрешений с улучшенной безопасностью
+RUN set -eux; \
+    # Создаем директории для приложений
+    mkdir -p /var/www /var/www/tmp /var/www/storage; \
+    chown -R www-data:www-data /var/www; \
+    chmod -R 755 /var/www; \
+    # Создаем директорию для логов
+    mkdir -p /var/log/php-fpm; \
+    chown -R www-data:www-data /var/log/php-fpm; \
+    chmod -R 755 /var/log/php-fpm; \
+    # Делаем entrypoint исполняемым
+    chmod +x /usr/local/bin/docker-entrypoint.sh; \
+    # Создаем конфигурационные директории
+    mkdir -p /usr/local/etc/php-fpm.d /usr/local/etc/php/conf.d; \
+    chown -R www-data:www-data /usr/local/etc/php-fpm.d /usr/local/etc/php/conf.d; \
+    chmod -R 775 /usr/local/etc/php-fpm.d /usr/local/etc/php/conf.d; \
+    # Предварительно создаем конфигурационные файлы
+    cp /usr/local/etc/php-fpm.d/www.conf.template /usr/local/etc/php-fpm.d/www.conf; \
+    cp /usr/local/etc/php/conf.d/99-overrides.ini.template /usr/local/etc/php/conf.d/99-overrides.ini;
+
+# Улучшенная проверка работоспособности с проверкой IonCube
+HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
+    CMD php-fpm -t && php -m | grep -i ioncube > /dev/null || exit 1
+
+# Рабочая директория
+WORKDIR /var/www
+
+# Точка входа
+ENTRYPOINT ["docker-entrypoint.sh"]
+
+# Запуск PHP-FPM
+CMD ["php-fpm"]
+
+# Этап разработки
+FROM base AS dev
+
+# Установка инструментов разработки
+RUN set -eux; \
+    pecl install xdebug; \
+    docker-php-ext-enable xdebug; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        vim \
+        nano \
+        htop; \
+    rm -rf /var/lib/apt/lists/*;
+
+# Конфигурация Xdebug для разработки
+RUN { \
+        echo "xdebug.mode=debug"; \
+        echo "xdebug.client_host=host.docker.internal"; \
+        echo "xdebug.start_with_request=trigger"; \
+        echo "xdebug.idekey=PHPSTORM"; \
+        echo "xdebug.log_level=0"; \
+    } > /usr/local/etc/php/conf.d/docker-php-ext-xdebug.ini
+
+# Конфигурация PHP для разработки
+RUN { \
+        echo "error_reporting = E_ALL"; \
+        echo "display_errors = On"; \
+        echo "display_startup_errors = On"; \
+        echo "log_errors = On"; \
+    } > /usr/local/etc/php/conf.d/99-dev.ini
+
+# Добавляем метку для dev-образа
+LABEL environment="development" \
+      org.opencontainers.image.description="PHP ${PHP_VERSION} FPM Development Image для Laravel на Debian с IonCube"
+
+# Этап продакшн
+FROM base AS prod
+
+# Оптимизированная конфигурация OpCache для продакшена
+RUN { \
+        echo "opcache.enable=1"; \
+        echo "opcache.memory_consumption=${PHP_OPCACHE_MEMORY_CONSUMPTION}"; \
+        echo "opcache.interned_strings_buffer=16"; \
+        echo "opcache.max_accelerated_files=${PHP_OPCACHE_MAX_ACCELERATED_FILES}"; \
+        echo "opcache.max_wasted_percentage=${PHP_OPCACHE_MAX_WASTED_PERCENTAGE}"; \
+        echo "opcache.validate_timestamps=${PHP_OPCACHE_VALIDATE_TIMESTAMPS}"; \
+        echo "opcache.revalidate_freq=0"; \
+        echo "opcache.fast_shutdown=1"; \
+        echo "opcache.enable_cli=0"; \
+        echo "opcache.preload_user=www-data"; \
+    } > /usr/local/etc/php/conf.d/10-opcache.ini
+
+# Конфигурация PHP для продакшена
+RUN { \
+        echo "error_reporting = E_ERROR | E_WARNING | E_PARSE"; \
+        echo "display_errors = Off"; \
+        echo "display_startup_errors = Off"; \
+        echo "log_errors = On"; \
+        echo "error_log = /var/log/php-fpm/error.log"; \
+    } > /usr/local/etc/php/conf.d/99-prod.ini
+
+# Удаляем лишние пакеты для минимизации размера образа
+RUN set -eux; \
+    apt-get autoremove -y; \
+    apt-get clean -y; \
+    rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*; \
+    composer clear-cache;
+
+# Добавляем метку для prod-образа
+LABEL environment="production" \
+      org.opencontainers.image.description="PHP ${PHP_VERSION} FPM Production Image для Laravel на Debian с IonCube"
